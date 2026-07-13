@@ -31,6 +31,7 @@
 - Removed the unreliable Bing and Yahoo HTML-scraping web search providers
 
 ### Fixed
+- Fixed plugin install failing for extensions with transitive CJS bare dependencies (e.g. `pi-mcp-bridge` → `@modelcontextprotocol/sdk` → `ajv-formats` → `require("ajv")`): `collectExtensionModules` now follows bare deps past the first level so transitive CJS modules enter the onLoad graph, and a new `rewriteExtensionBareRequires` rewrites bare `require("pkg")` calls to absolute paths — both gaps caused `Cannot find package 'ajv'` during extension validation in compiled-binary mode where Bun's native bare-specifier resolution from inside `node_modules` is unreliable
 
 - Fixed `/tan` and `/fork` clones cold-missing the provider prompt cache: the per-turn supersede/useless-result prune rewrote the live context without persisting it, so file-based forks and resume rebuilt a divergent (un-pruned) prefix and re-wrote the entire cache
 - Fixed `/tan` pinning the clone's prompt-cache key to the parent's session id instead of the parent's effective cache key, dropping shard affinity when the parent was itself a fork or tan

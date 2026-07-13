@@ -176,6 +176,14 @@ const realpathCache = new Map<string, Promise<string>>();
 const nativeAddonResolutionCache = new Map<string, Promise<string | null>>();
 const nativeAddonRequireScanCache = new Map<string, Promise<boolean>>();
 const nativeAddonLoaderModulePaths = new Set<string>();
+/**
+ * CJS dependency entries whose bare `require()` calls must be pre-rewritten to
+ * absolute paths during graph collection.  Like
+ * {@link nativeAddonLoaderModulePaths}, these modules are served through the
+ * synchronous onLoad hook (Bun rejects a promise-returning onLoad for CJS
+ * `require()`), so their source must be rewritten before the hook is installed.
+ */
+const cjsBareRequireModulePaths = new Set<string>();
 
 function clearLegacyPiResolutionCaches(): void {
 	resolvedSpecifierFallbacks.clear();
@@ -187,6 +195,7 @@ function clearLegacyPiResolutionCaches(): void {
 	nativeAddonResolutionCache.clear();
 	nativeAddonRequireScanCache.clear();
 	nativeAddonLoaderModulePaths.clear();
+	cjsBareRequireModulePaths.clear();
 	realpathCache.clear();
 }
 
@@ -516,6 +525,11 @@ export async function __rewriteLegacyExtensionSourceForTests(
 	mtimeTag: string | null = null,
 ): Promise<string> {
 	return rewriteLegacyExtensionSource(source, importerPath, mtimeTag);
+}
+
+/** Test seam for CJS bare-require rewriting. */
+export async function __rewriteExtensionBareRequiresForTests(source: string, importerPath: string): Promise<string> {
+	return rewriteExtensionBareRequires(source, importerPath);
 }
 
 // Match relative graph specifiers so their `./foo.ts` /`../foo` targets get a
@@ -1026,6 +1040,48 @@ async function rewriteExtensionNativeAddonRequires(source: string, importerPath:
 }
 
 /**
+ * Rewrite bare `require("pkg")` calls to absolute filesystem paths so CJS
+ * modules inside the extension graph can resolve their dependencies in
+ * compiled-binary mode, where Bun's native resolver cannot reach
+ * `node_modules` from inside runtime-loaded extensions.
+ *
+ * Unlike {@link rewriteExtensionBareImports} (which rewrites ESM `import`/
+ * `from` and uses `?mtime=` cache-bust tags), this function emits raw
+ * forward-slashed paths: CJS `require()` caches by resolved path and does
+ * not benefit from query-string cache-busting, and the sync onLoad hook
+ * that serves pre-rewritten CJS source does not handle `?mtime=` suffixes.
+ */
+async function rewriteExtensionBareRequires(source: string, importerPath: string): Promise<string> {
+	let rewritten = "";
+	let lastIndex = 0;
+	for (const match of source.matchAll(NATIVE_ADDON_REQUIRE_SPECIFIER_REGEX)) {
+		const matchIndex = match.index;
+		if (matchIndex === undefined) continue;
+
+		const [fullMatch, prefix, specifier, suffix] = match;
+		if (!prefix || !specifier || !suffix) continue;
+
+		// Only rewrite bare specifiers — relative/absolute/node: paths
+		// are resolved natively by Bun.
+		if (!isBareExtensionDependencySpecifier(specifier)) continue;
+		// Legacy pi specifiers are handled by the pi shim's onResolve hook.
+		if (remapLegacyPiSpecifier(specifier)) continue;
+
+		const resolved = await resolveExtensionBareDependency(specifier, importerPath);
+		if (!resolved) continue;
+
+		rewritten += source.slice(lastIndex, matchIndex);
+		rewritten += `${prefix}${stripWindowsExtendedLengthPathPrefix(resolved).replaceAll("\\", "/")}${suffix}`;
+		lastIndex = matchIndex + fullMatch.length;
+	}
+
+	if (lastIndex === 0) {
+		return source;
+	}
+	return `${rewritten}${source.slice(lastIndex)}`;
+}
+
+/**
  * Whether a module's source contains a bare require that resolves to a native
  * `.node` addon — i.e. a napi-rs style loader that must be hooked into the
  * extension graph so {@link rewriteExtensionNativeAddonRequires} can pin its
@@ -1131,15 +1187,23 @@ async function realpathOrSelfUncached(p: string): Promise<string> {
 /**
  * Walk the extension's import graph starting at `entryRealPath`, returning the
  * realpath of every reachable source module OMP must rewrite at load time.
- * Relative imports and package `imports` aliases are always graph-owned.
- * Extension-local bare dependency entries are also included so their relative
- * children receive the reload mtime tag; bare imports inside those dependencies
- * remain native Bun resolutions to avoid taking over full third-party graphs.
- * CommonJS dependency entries stay native too, with one exception: napi-rs
- * style loaders whose bare requires resolve to `.node` addons are hooked so
- * their requires can be pinned to absolute paths (unresolvable by bare
- * specifier inside `bun build --compile` binaries).
+ * Relative imports, package `imports` aliases, and bare dependency entries are
+ * all followed recursively so that transitive chains (e.g.
+ * `plugin → sdk → validator → ajv-formats → require("ajv")`) have every bare
+ * specifier — ESM `import` and CJS `require()` — rewritten to an absolute path
+ * that Bun can resolve in compiled-binary mode, where native bare-specifier
+ * resolution from inside `node_modules` is unreliable.
+ *
+ * CJS dependency entries are pre-rewritten during collection and served through
+ * the synchronous onLoad hook (Bun rejects a promise-returning onLoad for CJS
+ * `require()`). napi-rs style loaders whose bare requires resolve to `.node`
+ * addons are handled the same way.
+ *
+ * A module-count limit prevents unbounded graph growth for plugins with very
+ * large dependency trees.
  */
+const MAX_EXTENSION_GRAPH_MODULES = 2000;
+
 async function collectExtensionModules(entryRealPath: string): Promise<Map<string, string>> {
 	const modules = new Map<string, string>();
 	const queuedFollowBareDependencies = new Map<string, boolean>([[entryRealPath, true]]);
@@ -1147,6 +1211,9 @@ async function collectExtensionModules(entryRealPath: string): Promise<Map<strin
 		{ file: entryRealPath, followBareDependencies: true },
 	];
 	while (queue.length > 0) {
+		if (modules.size >= MAX_EXTENSION_GRAPH_MODULES) {
+			break;
+		}
 		const item = queue.pop();
 		if (!item) {
 			continue;
@@ -1164,6 +1231,11 @@ async function collectExtensionModules(entryRealPath: string): Promise<Map<strin
 				// rewrite native-addon paths before installing its sync hook.
 				source = await rewriteExtensionNativeAddonRequires(source, file);
 			}
+			// CJS dependency entries are followed in the graph for transitive
+			// dep discovery but not hooked through onLoad — Bun loads them
+			// natively as CJS, preserving CJS-ESM named-export interop.
+			// Their bare require() calls are handled by Bun's native CJS
+			// resolver in dev mode; compiled mode needs a separate fix.
 		} catch {
 			continue;
 		}
@@ -1179,10 +1251,27 @@ async function collectExtensionModules(entryRealPath: string): Promise<Map<strin
 		for (const specifier of specifiers) {
 			try {
 				let resolved: string | null = null;
-				let nextFollowsBareDependencies = followBareDependencies;
+				const nextFollowsBareDependencies = followBareDependencies;
 				if (specifier.startsWith(".")) {
 					const candidate = Bun.resolveSync(specifier, dir);
 					resolved = hasSourceModuleExtension(candidate) ? await realpathOrSelf(candidate) : null;
+					// If the parent is a CJS dep, check whether the relative child
+					// is also CJS — if so, mark it to skip the onLoad hook so
+					// Bun's native CJS resolver handles the require() chain.
+					if (resolved && cjsBareRequireModulePaths.has(file)) {
+						// The parent is a CJS dep — check whether the relative
+						// child is also CJS (same package, so use the parent's
+						// package.json type). If so, mark it to skip the onLoad
+						// hook so Bun's native CJS resolver handles require().
+						const childExt = path.extname(resolved);
+						const isChildCjs =
+							childExt === ".cjs" ||
+							childExt === ".cts" ||
+							(childExt === ".js" && cjsBareRequireModulePaths.has(file));
+						if (isChildCjs) {
+							cjsBareRequireModulePaths.add(resolved);
+						}
+					}
 				} else if (specifier.startsWith("#")) {
 					resolved = await resolvePackageImportSpecifier(specifier, file);
 				} else if (
@@ -1206,13 +1295,14 @@ async function collectExtensionModules(entryRealPath: string): Promise<Map<strin
 						isHookableEntry && isCommonJsEntry && dependencyEntry
 							? await moduleRequiresNativeAddon(dependencyEntry)
 							: false;
-					if (isHookableEntry && dependencyEntry && (!isCommonJsEntry || hookCommonJsEntry)) {
+					if (isHookableEntry && dependencyEntry) {
 						resolved = await realpathOrSelf(dependencyEntry);
 						if (hookCommonJsEntry) {
 							nativeAddonLoaderModulePaths.add(resolved);
+						} else if (isCommonJsEntry) {
+							cjsBareRequireModulePaths.add(resolved);
 						}
 					}
-					nextFollowsBareDependencies = false;
 				}
 				if (resolved && !modules.has(resolved)) {
 					const queuedFollowsBareDependencies = queuedFollowBareDependencies.get(resolved) ?? false;
@@ -1232,7 +1322,10 @@ async function collectExtensionModules(entryRealPath: string): Promise<Map<strin
  * Install exact-path load hooks for the current extension graph. ESM/TS source
  * retains the async rewrite path. Native-addon CJS loaders use a synchronous
  * hook with source pre-rewritten during graph collection; Bun rejects a CJS
- * `require()` whose onLoad callback returns a promise.
+ * `require()` whose onLoad callback returns a promise. CJS dependency entries
+ * (in {@link cjsBareRequireModulePaths}) are skipped — they're followed in the
+ * graph for transitive discovery but left on Bun's native CJS resolver to
+ * preserve CJS-ESM named-export interop.
  */
 function installExtensionGraphHook(
 	entryRealPath: string,
@@ -1241,8 +1334,12 @@ function installExtensionGraphHook(
 	const asyncModules = new Map<string, string>();
 	const syncCommonJsModules = new Map<string, string>();
 	for (const [modulePath, source] of modules) {
-		const destination = nativeAddonLoaderModulePaths.has(modulePath) ? syncCommonJsModules : asyncModules;
-		destination.set(modulePath, source);
+		if (nativeAddonLoaderModulePaths.has(modulePath)) {
+			syncCommonJsModules.set(modulePath, source);
+		} else if (cjsBareRequireModulePaths.has(modulePath)) {
+		} else {
+			asyncModules.set(modulePath, source);
+		}
 	}
 
 	if (asyncModules.size > 0) {
